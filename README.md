@@ -55,35 +55,13 @@ deployed in CI environments for tracking the build performance over time.
 discover direct includes and walk the AST. The CMake target graph is read from
 the CMake File API or the Ninja build file.
 
-## Requirements
-
-If building the tool from source, a recent stable Rust toolchain (edition 2024)
-is needed.
-
-For the tool, the following are needed:
-- Clang, for producing traces with `-ftime-trace` or running with `--header-usage`
-- `compile_commands.json`, for `--header-usage` and source-to-target mapping
-- CMake File API output or a Ninja build file, for target timings
-
-## Build
-
-```sh
-cargo build --release
-```
-
-The binary is written to `target/release/build-time-insight`. To install it:
-
-```sh
-cargo install --path .
-```
-
-Run the test suite with:
-
-```sh
-cargo test
-```
-
 ## Producing traces
+
+Requirements:
+
+- Clang, for producing traces with `-ftime-trace`
+- `compile_commands.json` to be generated during the build
+- CMake File API output or a Ninja build file, for target timings
 
 Build the project with Clang's `-ftime-trace` flag. For CMake:
 
@@ -120,7 +98,8 @@ build-time-insight analyze build/ -j 4
 # `compile_commands.json`.
 # Note: This re-runs the compiler for every translation unit, so it is significantly
 # slower than trace-only analysis. It also consumes more memory, so the number of
-# parallel jobs may need to be limited.
+# parallel jobs may need to be limited. Clang and the `compile_commands.json` file
+# need to be present for this to work.
 build-time-insight analyze build/ --header-usage
 ```
 
@@ -277,6 +256,26 @@ build-time-insight compare base.bin target.bin \
   `--max-templates` values can hide data from later comparisons.
 - The binary report is an internal, compressed format. Regenerate reports
   rather than editing them by hand.
+
+## Build from source
+
+A recent stable Rust toolchain (edition 2024) is needed to build from source.
+
+```sh
+cargo build --release
+```
+
+The binary is written to `target/release/build-time-insight`. To install it:
+
+```sh
+cargo install --path .
+```
+
+Run the test suite with:
+
+```sh
+cargo test
+```
 
 ## License
 
