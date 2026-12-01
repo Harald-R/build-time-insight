@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.3.0
+
+### Added
+
+- `report --html <PATH>` writes a self-contained HTML report with the embedded
+  dashboard and report data.
+
 ## v0.2.0
 
 ### Added

@@ -138,6 +138,9 @@ build-time-insight report report.bin --limit 50
 
 # Write the resolved summary as YAML instead of printing it.
 build-time-insight report report.bin --yaml summary.yaml
+
+# Write a self-contained HTML report that can be opened in a browser or shared.
+build-time-insight report report.bin --html output.html
 ```
 
 Example output, with paths shortened and some sections omitted:
@@ -163,16 +166,19 @@ Longest files to compile (3 of 8)
 113.636 ms (11.4%)  src/geometry.cpp
 ```
 
-### HTML visualization
+#### HTML dashboard
 
-The repository includes a self-contained dashboard in `web/report.html`. It shows
-totals, ranked units/headers/templates, header usage, inclusion graphs, and
-target graphs. Examples of the report can be seen in [these images](#build-time-insight).
+When using the `--html` option, an HTML dashboard is generated which can be opened in a
+browser. It embeds the binary report, making it self-contained and portable (i.e. it
+can be shared without the original report binary). The dashboard shows totals, ranked
+units/headers/templates, header usage, inclusion graphs, and target graphs. Examples
+of the dashboard can be seen in [these images](#build-time-insight).
 
-The dashboard is published to [here](https://harald-r.github.io/build-time-insight).
-Open the page and load a gzip-compressed `report.bin` with drag-and-drop or the
-file picker. Loaded reports stay in the browser; no report data is uploaded.
-`web/report.html` can also be opened directly for local use.
+The original dashboard, without any binary embedded, can be found in `web/report.html`.
+It is also published [here](https://harald-r.github.io/build-time-insight).
+Open the page and load a `report.bin` file with drag-and-drop or the file picker.
+Loaded reports stay in the browser; no report data is uploaded. `web/report.html`
+can also be opened directly for local use.
 
 ### Compare
 

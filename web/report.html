@@ -402,6 +402,8 @@ Check your Browserslist config to be sure that your targets are set up correctly
 </head>
 
 <body class="bg-gray-50 dark:bg-gray-900 font-sans text-gray-900 dark:text-gray-100">
+    <!-- Replaced by `build-time-insight report --html` with an embedded report. -->
+    <!-- BUILD_TIME_INSIGHT_REPORT -->
     <!-- Report loading overlay. Covers the dashboard while a report is read,
          decompressed, decoded, and rendered. -->
     <div id="loading-overlay"
@@ -1314,7 +1316,7 @@ Check your Browserslist config to be sure that your targets are set up correctly
             requestAnimationFrame(() => requestAnimationFrame(fn));
         }
 
-        async function processFile(file) {
+        async function processFile(file, persist = true) {
             showLoading('Reading file\u2026', 10);
             try {
                 const buffer = await file.arrayBuffer();
@@ -1332,7 +1334,7 @@ Check your Browserslist config to be sure that your targets are set up correctly
                 render(reportData);
                 setLoadedReportName(file.name);
                 hideError();
-                persistReport(file).catch(() => { });
+                if (persist) persistReport(file).catch(() => { });
             } catch (err) {
                 showError('Failed to parse report: ' + err.message);
             } finally {
@@ -1340,8 +1342,22 @@ Check your Browserslist config to be sure that your targets are set up correctly
             }
         }
 
-        // Restores the last report that loaded without errors.
+        // Loads the report embedded by `build-time-insight report --html`, or
+        // restores the last report that loaded without errors when using the
+        // hosted dashboard.
         document.addEventListener('DOMContentLoaded', async () => {
+            const embedded = document.getElementById('embedded-report');
+            if (embedded && embedded.textContent.trim()) {
+                try {
+                    const bytes = Uint8Array.from(
+                        atob(embedded.textContent.trim()), c => c.charCodeAt(0));
+                    const name = embedded.dataset.name || 'report.bin';
+                    await processFile(new File([bytes], name), false);
+                } catch (err) {
+                    showError('Failed to load the embedded report: ' + err.message);
+                }
+                return;
+            }
             try {
                 const stored = await loadLastReport();
                 if (stored && stored.file) {

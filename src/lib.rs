@@ -11,6 +11,7 @@ pub mod build_traces;
 pub mod cli;
 pub mod compare;
 pub mod header_usage;
+pub mod html;
 pub mod interner;
 pub mod raw_trace;
 pub mod report;

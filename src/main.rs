@@ -4,7 +4,7 @@ use anyhow::Context;
 use build_time_insight::report::{self, Report};
 use build_time_insight::summary::ReportSummary;
 
-use build_time_insight::{analyzer, build_info, cli, compare};
+use build_time_insight::{analyzer, build_info, cli, compare, html};
 use std::io::{IsTerminal, Read};
 use std::process::ExitCode;
 
@@ -85,6 +85,14 @@ fn run_analyze(args: &cli::AnalyzeArgs, quiet: bool) -> anyhow::Result<()> {
 }
 
 fn run_report(args: &cli::ReportArgs) -> anyhow::Result<()> {
+    if let Some(output) = &args.html {
+        let bytes = std::fs::read(&args.report)
+            .with_context(|| format!("failed to read '{}'", args.report.display()))?;
+        html::write_report_html(&args.report, &bytes, output)?;
+        println!("Wrote HTML report to {}", output.display());
+        return Ok(());
+    }
+
     let limit = args.limit();
     let report = report::read_report(&args.report)?;
     let summary = ReportSummary::from_report(&report, limit);

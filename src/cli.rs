@@ -96,8 +96,15 @@ pub struct ReportArgs {
     pub limit: Option<usize>,
 
     /// Write the results to this YAML file instead of printing them.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "html")]
     pub yaml: Option<PathBuf>,
+
+    /// Write a standalone HTML report instead of printing the summary.
+    ///
+    /// The dashboard is embedded in the binary, so the generated file is
+    /// self-contained and can be opened or shared without the tool.
+    #[arg(long, value_name = "PATH", conflicts_with = "yaml")]
+    pub html: Option<PathBuf>,
 }
 
 /// The format written to stdout by the compare command.
@@ -420,6 +427,37 @@ mod tests {
         let args = report_args(&cli);
         assert_eq!(args.report, PathBuf::from("Cargo.toml"));
         assert_eq!(args.yaml, Some(PathBuf::from("/tmp/summary.yaml")));
+        assert_eq!(args.html, None);
+    }
+
+    #[test]
+    fn test_report_command_parses_html_output() {
+        let cli = Cli::try_parse_from([
+            "build-time-insight",
+            "report",
+            "Cargo.toml",
+            "--html",
+            "/tmp/report.html",
+        ])
+        .unwrap();
+        let args = report_args(&cli);
+        assert_eq!(args.html, Some(PathBuf::from("/tmp/report.html")));
+        assert_eq!(args.yaml, None);
+    }
+
+    #[test]
+    fn test_report_html_and_yaml_conflict() {
+        let err = Cli::try_parse_from([
+            "build-time-insight",
+            "report",
+            "Cargo.toml",
+            "--html",
+            "/tmp/report.html",
+            "--yaml",
+            "/tmp/summary.yaml",
+        ])
+        .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     #[test]
