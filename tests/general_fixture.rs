@@ -28,6 +28,33 @@ fn fixture_build_dirs() -> Vec<PathBuf> {
     support::fixture_build_dirs(FIXTURE)
 }
 
+/// Returns true when `clang++` can preprocess a trivial C++ program.
+///
+/// Header-usage analysis re-runs the compiler from `compile_commands.json`,
+/// which invokes `clang++` by name. A machine can have Clang installed but
+/// still lack the C++ standard library headers, in which case that analysis
+/// cannot produce data; the test should skip rather than fail.
+fn cpp_compiler_available() -> bool {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let Ok(mut child) = Command::new("clang++")
+        .args(["-std=c++17", "-fsyntax-only", "-x", "c++", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(b"#include <array>\nint main() {}\n");
+    }
+
+    child.wait().is_ok_and(|status| status.success())
+}
+
 // ---------------------------------------------------------------------------
 // Correctness checks
 // ---------------------------------------------------------------------------
@@ -320,6 +347,14 @@ fn general_fixture_header_usage_is_classified_correctly() {
         .collect();
     if dirs.is_empty() {
         eprintln!("SKIP: no fixture build dir with compile_commands.json");
+        return;
+    }
+
+    if !cpp_compiler_available() {
+        eprintln!(
+            "SKIP: clang++ cannot preprocess a trivial C++ program \
+             (missing compiler or C++ standard library headers)"
+        );
         return;
     }
 
