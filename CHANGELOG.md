@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.4.0
+
+### Changed
+
+- Extended log messages, to provide more useful information to the user and to avoid silent execution without feedback.
+
 ## v0.3.0
 
 ### Added
