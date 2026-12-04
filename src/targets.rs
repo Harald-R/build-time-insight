@@ -152,9 +152,17 @@ fn load_raw_targets(build_dir: &str) -> Option<Vec<RawTarget>> {
     if let Some(targets) = load_codemodel(build_dir)
         && !targets.is_empty()
     {
+        log::info!("Target graph: using CMake File API");
         return Some(targets);
     }
-    load_ninja(build_dir)
+    if let Some(targets) = load_ninja(build_dir)
+        && !targets.is_empty()
+    {
+        log::info!("Target graph: using build.ninja");
+        return Some(targets);
+    }
+    log::debug!("Target graph: no CMake File API or build.ninja data found");
+    None
 }
 
 // ---------------------------------------------------------------------------

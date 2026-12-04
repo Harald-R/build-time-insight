@@ -13,6 +13,7 @@ pub mod compare;
 pub mod header_usage;
 pub mod html;
 pub mod interner;
+pub mod logging;
 pub mod raw_trace;
 pub mod report;
 pub mod summary;

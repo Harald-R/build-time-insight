@@ -4,7 +4,7 @@ use anyhow::Context;
 use build_time_insight::report::{self, Report};
 use build_time_insight::summary::ReportSummary;
 
-use build_time_insight::{analyzer, build_info, cli, compare, html};
+use build_time_insight::{analyzer, build_info, cli, compare, html, logging};
 use std::io::{IsTerminal, Read};
 use std::process::ExitCode;
 
@@ -21,10 +21,7 @@ fn main() -> ExitCode {
 
 fn run() -> anyhow::Result<ExitCode> {
     let cli = cli::Cli::parse();
-    env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or(cli.log_level().to_string()),
-    )
-    .init();
+    logging::init(cli.log_level());
 
     let quiet = cli.quiet;
     match cli.command {
@@ -60,12 +57,13 @@ fn reset_broken_pipe() {
 fn reset_broken_pipe() {}
 
 fn run_analyze(args: &cli::AnalyzeArgs, quiet: bool) -> anyhow::Result<()> {
+    let total_started = std::time::Instant::now();
     let show_progress = !quiet && !args.no_progress && std::io::stderr().is_terminal();
     let build_dir = args.build_dir.to_string_lossy().into_owned();
     let jobs = args.jobs();
     log::info!("Build dir: {}", build_dir);
     log::info!("Jobs: {}", jobs);
-
+    log::info!("Reading build info...");
     let build_info = build_info::extract_build_info(&build_dir);
 
     let analysis = analyzer::analyze_build_dir(
@@ -77,17 +75,25 @@ fn run_analyze(args: &cli::AnalyzeArgs, quiet: bool) -> anyhow::Result<()> {
     )?;
 
     let mut report = Report::new(analysis.strings, build_info, analysis.result);
+    log::info!("Slimming report data...");
     report.slim(args.max_per_unit, args.max_templates);
     let path = &args.output;
+    log::info!("Writing report to {}...", path.display());
     report::write_report(&report, path)?;
+    log::info!(
+        "Analysis completed in {:.1}s",
+        total_started.elapsed().as_secs_f64()
+    );
     println!("Wrote report to {}", path.display());
     Ok(())
 }
 
 fn run_report(args: &cli::ReportArgs) -> anyhow::Result<()> {
+    log::info!("Reading report from {}...", args.report.display());
     if let Some(output) = &args.html {
         let bytes = std::fs::read(&args.report)
             .with_context(|| format!("failed to read '{}'", args.report.display()))?;
+        log::info!("Writing HTML report to {}...", output.display());
         html::write_report_html(&args.report, &bytes, output)?;
         println!("Wrote HTML report to {}", output.display());
         return Ok(());
@@ -108,6 +114,7 @@ fn run_report(args: &cli::ReportArgs) -> anyhow::Result<()> {
 }
 
 fn run_compare(args: &cli::CompareArgs) -> anyhow::Result<ExitCode> {
+    log::info!("Reading comparison inputs...");
     let (diff, mut thresholds) = match &args.target {
         Some(target) => {
             let base = report::read_report(&args.base)?;

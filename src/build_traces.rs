@@ -37,12 +37,15 @@ pub fn glob_trace_paths(build_dir: &str, excludes: &[String]) -> Vec<PathBuf> {
     };
     let pattern = build_dir.to_owned() + "/**/*.json";
     let mut paths = Vec::new();
+    let mut excluded_count = 0usize;
+    let mut probe_count = 0usize;
     match glob::glob(&pattern) {
         Ok(entries) => {
             for entry in entries {
                 match entry {
                     Ok(path) => {
                         if is_excluded(&path) {
+                            excluded_count += 1;
                             log::debug!("Excluding '{}'", path.display());
                             continue;
                         }
@@ -51,6 +54,7 @@ pub fn glob_trace_paths(build_dir: &str, excludes: &[String]) -> Vec<PathBuf> {
                         // sniff other files for a trace payload (clang <= 21
                         // names module-interface phase traces after the PCM).
                         if is_cmake_probe_trace(build_dir, &path) {
+                            probe_count += 1;
                             log::debug!("Ignoring CMake probe trace '{}'", path.display());
                             continue;
                         }
@@ -73,6 +77,12 @@ pub fn glob_trace_paths(build_dir: &str, excludes: &[String]) -> Vec<PathBuf> {
         Err(e) => {
             log::error!("Glob pattern error for '{}': {}", pattern, e);
         }
+    }
+    if excluded_count > 0 {
+        log::info!("Excluded {excluded_count} trace file(s) matching --exclude patterns");
+    }
+    if probe_count > 0 {
+        log::info!("Ignored {probe_count} CMake probe trace(s)");
     }
     log::trace!("Found {} trace files", paths.len());
     paths
