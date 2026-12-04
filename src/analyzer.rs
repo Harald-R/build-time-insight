@@ -740,6 +740,7 @@ impl PhaseProgress {
             );
             bar.set_message(label);
             bar.enable_steady_tick(Duration::from_millis(100));
+            crate::logging::set_active_bar(bar.clone());
             Some(bar)
         } else {
             None
@@ -782,6 +783,7 @@ impl PhaseProgress {
     }
 
     fn finish(self, summary: String) {
+        crate::logging::clear_active_bar();
         match self.bar {
             Some(bar) => bar.finish_with_message(summary),
             None => log::info!("{summary}"),

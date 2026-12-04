@@ -4,7 +4,7 @@ use anyhow::Context;
 use build_time_insight::report::{self, Report};
 use build_time_insight::summary::ReportSummary;
 
-use build_time_insight::{analyzer, build_info, cli, compare, html};
+use build_time_insight::{analyzer, build_info, cli, compare, html, logging};
 use std::io::{IsTerminal, Read};
 use std::process::ExitCode;
 
@@ -21,10 +21,7 @@ fn main() -> ExitCode {
 
 fn run() -> anyhow::Result<ExitCode> {
     let cli = cli::Cli::parse();
-    env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or(cli.log_level().to_string()),
-    )
-    .init();
+    logging::init(cli.log_level());
 
     let quiet = cli.quiet;
     match cli.command {
