@@ -3,7 +3,9 @@
 use std::cmp::min;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use itertools::Itertools;
 use rayon::iter::{
@@ -690,6 +692,145 @@ struct TraceResult {
     unit: UnitAnalysis,
 }
 
+/// Width of the current-file column in the progress bar. Keeping it fixed
+/// stops the elapsed/ETA columns from shifting when file names change length.
+const PROGRESS_MESSAGE_WIDTH: usize = 40;
+
+/// Truncates a message from the left (keeping the file name visible) or pads it
+/// to exactly [`PROGRESS_MESSAGE_WIDTH`] characters.
+fn fixed_width_message(message: &str) -> String {
+    let message = message.replace(['\n', '\r'], " ");
+    let len = message.chars().count();
+    if len > PROGRESS_MESSAGE_WIDTH {
+        let tail: String = message
+            .chars()
+            .skip(len - (PROGRESS_MESSAGE_WIDTH - 1))
+            .collect();
+        format!("…{tail}")
+    } else {
+        let mut padded = message;
+        padded.push_str(&" ".repeat(PROGRESS_MESSAGE_WIDTH - len));
+        padded
+    }
+}
+
+/// Progress reporting for one analysis phase.
+///
+/// Uses a live indicatif bar when stderr is a terminal. Otherwise it writes an
+/// informative line for roughly every tenth of the phase, so redirected and CI
+/// logs still show that work is moving.
+struct PhaseProgress {
+    bar: Option<indicatif::ProgressBar>,
+    label: &'static str,
+    len: u64,
+    done: AtomicU64,
+    started: Instant,
+}
+
+impl PhaseProgress {
+    fn new(label: &'static str, len: usize, enabled: bool) -> Self {
+        let bar = if enabled && len > 0 {
+            let bar = indicatif::ProgressBar::new(len as u64);
+            bar.set_style(
+                indicatif::ProgressStyle::with_template(
+                    "{bar:40} {pos}/{len} {msg} [{elapsed_precise}] [{eta_precise}]",
+                )
+                .expect("valid progress template")
+                .progress_chars("=>-"),
+            );
+            bar.set_message(label);
+            bar.enable_steady_tick(Duration::from_millis(100));
+            Some(bar)
+        } else {
+            None
+        };
+        Self {
+            bar,
+            label,
+            len: len as u64,
+            done: AtomicU64::new(0),
+            started: Instant::now(),
+        }
+    }
+
+    /// Shows the item that is currently being processed.
+    fn start(&self, message: &str) {
+        if let Some(bar) = &self.bar {
+            bar.set_message(fixed_width_message(message));
+        }
+    }
+
+    /// Records one finished item.
+    fn inc(&self) {
+        let done = self.done.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(bar) = &self.bar {
+            bar.inc(1);
+        } else if self.len >= 20 {
+            let step = (self.len / 10).max(1);
+            if done % step == 0 && done < self.len {
+                let elapsed_s = self.started.elapsed().as_secs_f64().max(0.001);
+                let percent = done * 100 / self.len;
+                let rate = done as f64 / elapsed_s;
+                let eta_s = (self.len - done) as f64 / rate;
+                log::info!(
+                    "{}: {done}/{} ({percent}%, {rate:.1}/s, {elapsed_s:.0}s elapsed, ~{eta_s:.0}s eta)",
+                    self.label,
+                    self.len
+                );
+            }
+        }
+    }
+
+    fn finish(self, summary: String) {
+        match self.bar {
+            Some(bar) => bar.finish_with_message(summary),
+            None => log::info!("{summary}"),
+        }
+    }
+}
+
+/// Aggregated outcomes of the header-usage compiler reruns.
+#[derive(Default)]
+struct HeaderUsageCounts {
+    analyzed: AtomicUsize,
+    skipped: AtomicUsize,
+    failed: AtomicUsize,
+    fallback: AtomicUsize,
+}
+
+impl HeaderUsageCounts {
+    fn record(&self, outcome: crate::header_usage::HeaderUsageOutcome, used_fallback: bool) {
+        use crate::header_usage::HeaderUsageOutcome;
+        let counter = match outcome {
+            HeaderUsageOutcome::Analyzed => &self.analyzed,
+            HeaderUsageOutcome::NoDirectIncludes => &self.skipped,
+            HeaderUsageOutcome::PreprocessFailed
+            | HeaderUsageOutcome::AstDumpFailed
+            | HeaderUsageOutcome::AstParseFailed => &self.failed,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        if used_fallback {
+            self.fallback.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn summary(&self) -> String {
+        let analyzed = self.analyzed.load(Ordering::Relaxed);
+        let skipped = self.skipped.load(Ordering::Relaxed);
+        let failed = self.failed.load(Ordering::Relaxed);
+        let fallback = self.fallback.load(Ordering::Relaxed);
+        let mut summary =
+            format!("Header usage: {analyzed} analyzed, {skipped} skipped, {failed} failed");
+        if fallback > 0 {
+            summary.push_str(&format!(" ({fallback} used compiler fallback)"));
+        }
+        if failed > 0 {
+            summary.push_str("; rerun with -v for details");
+        }
+        summary
+    }
+}
+
 /// Analyze the build directory using up to `jobs` worker threads.
 ///
 /// Each worker thread processes one trace file completely (parse -> tree ->
@@ -705,99 +846,111 @@ pub fn analyze_build_dir(
     header_usage: bool,
     show_progress: bool,
 ) -> anyhow::Result<Analysis> {
+    log::info!("Scanning {build_dir} for trace files...");
     let paths = crate::build_traces::glob_trace_paths(build_dir, excludes);
     if paths.is_empty() {
         anyhow::bail!(
             "found no *.cpp.json or *.cppm.json traces in '{build_dir}'; compile with -ftime-trace"
         );
     }
-    let bar = if show_progress {
-        let bar = indicatif::ProgressBar::new(paths.len() as u64);
-        bar.set_style(
-            indicatif::ProgressStyle::with_template(
-                "{bar:40} {pos}/{len} units [{elapsed_precise}]",
-            )
-            .expect("valid progress template")
-            .progress_chars("=>-"),
-        );
-        Some(bar)
-    } else {
-        None
-    };
+    let path_count = paths.len();
+    log::info!("Found {path_count} trace file(s)");
     let root = project_root(build_dir);
+    match &root {
+        Some(root) => log::info!("Project root: {root}"),
+        None => {
+            log::warn!("Could not determine the project root; source paths may remain absolute")
+        }
+    }
     let compile_commands = if header_usage {
         crate::header_usage::CompileCommands::load(build_dir)
     } else {
         None
     };
+    log::info!("Parsing {path_count} trace file(s) with {jobs} job(s)");
+    let parse_progress = PhaseProgress::new("parsing traces", path_count, show_progress);
+    let parse_started = Instant::now();
     let interner = Mutex::new(Interner::with_root(root.clone()));
     let shared = &interner;
     let root_ref = root.as_deref();
     let compile_commands_ref = &compile_commands;
-    let bar_ref = &bar;
+    let progress_ref = &parse_progress;
     let trace_results: Vec<TraceResult> = build_pool(jobs).install(move || {
         paths
             .into_par_iter()
             .filter_map(|path| {
-                let trace = crate::build_traces::parse_trace_file(&path)?;
                 let trace_name = path
                     .file_name()
                     .and_then(|name| name.to_str())
                     .unwrap_or("");
-                let is_primary =
-                    trace_name.ends_with(".cpp.json") || trace_name.ends_with(".cppm.json");
-                let detail = crate::build_traces::source_file_from_trace(&trace);
-                let pcm = crate::build_traces::pcm_file_from_trace(&trace);
-                let fallback_source = path.to_str()?.strip_suffix(".json")?.to_string();
+                progress_ref.start(trace_name);
+                let result = (|| -> Option<TraceResult> {
+                    let trace = crate::build_traces::parse_trace_file(&path)?;
+                    let is_primary =
+                        trace_name.ends_with(".cpp.json") || trace_name.ends_with(".cppm.json");
+                    let detail = crate::build_traces::source_file_from_trace(&trace);
+                    let pcm = crate::build_traces::pcm_file_from_trace(&trace);
+                    let fallback_source = path.to_str()?.strip_suffix(".json")?.to_string();
 
-                let source = if is_primary && !detail.is_empty() && !detail.ends_with(".pcm") {
-                    detail
-                } else if let Some(pcm) = &pcm {
-                    if is_primary {
-                        // Clang <= 21 points OptModule at the PCM for module
-                        // interface units; the trace file still names the source.
+                    let source = if is_primary && !detail.is_empty() && !detail.ends_with(".pcm") {
+                        detail
+                    } else if let Some(pcm) = &pcm {
+                        if is_primary {
+                            // Clang <= 21 points OptModule at the PCM for module
+                            // interface units; the trace file still names the source.
+                            fallback_source.clone()
+                        } else {
+                            // Separate PCM-generation phase trace; resolve it to the
+                            // module source after all traces have been seen.
+                            format!("\0pcm:{pcm}")
+                        }
+                    } else if !detail.is_empty() {
+                        detail
+                    } else if is_primary {
                         fallback_source.clone()
                     } else {
-                        // Separate PCM-generation phase trace; resolve it to the
-                        // module source after all traces have been seen.
-                        format!("\0pcm:{pcm}")
-                    }
-                } else if !detail.is_empty() {
-                    detail
-                } else if is_primary {
-                    fallback_source.clone()
-                } else {
-                    let stem = Path::new(&fallback_source)
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or_default();
-                    format!("\0stem:{stem}")
-                };
+                        let stem = Path::new(&fallback_source)
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or_default();
+                        format!("\0stem:{stem}")
+                    };
 
-                let trace_tree = TraceTree::from(trace.trace_events);
-                let file_trace = FileTrace {
-                    trace_file: path.to_str()?.to_string(),
-                    source_file: Some(source.clone()),
-                    trace_tree,
-                };
-                let (unit_id, unit) = analyze_unit(&file_trace, shared);
-                if let Some(bar) = bar_ref {
-                    bar.inc(1);
-                }
-                Some(TraceResult {
-                    source,
-                    fallback_source,
-                    pcm,
-                    is_primary,
-                    unit_id,
-                    unit,
-                })
+                    let trace_tree = TraceTree::from(trace.trace_events);
+                    let file_trace = FileTrace {
+                        trace_file: path.to_str()?.to_string(),
+                        source_file: Some(source.clone()),
+                        trace_tree,
+                    };
+                    let (unit_id, unit) = analyze_unit(&file_trace, shared);
+                    Some(TraceResult {
+                        source,
+                        fallback_source,
+                        pcm,
+                        is_primary,
+                        unit_id,
+                        unit,
+                    })
+                })();
+                progress_ref.inc();
+                result
             })
             .collect()
     });
-    if let Some(bar) = &bar {
-        bar.finish_and_clear();
-    }
+    let parsed_count = trace_results.len();
+    let unreadable = path_count.saturating_sub(parsed_count);
+    let parse_summary = if unreadable > 0 {
+        format!(
+            "Parsed {parsed_count} units in {:.1}s ({unreadable} unreadable trace file(s))",
+            parse_started.elapsed().as_secs_f64()
+        )
+    } else {
+        format!(
+            "Parsed {parsed_count} units in {:.1}s",
+            parse_started.elapsed().as_secs_f64()
+        )
+    };
+    parse_progress.finish(parse_summary);
 
     // Map PCM outputs to their module source, then merge phase traces belonging
     // to the same translation unit.
@@ -851,22 +1004,39 @@ pub fn analyze_build_dir(
 
     if header_usage {
         let mut units: Vec<(StringId, UnitAnalysis)> = unit_analysis.into_iter().collect();
+        let unit_count = units.len();
+        log::info!("Header usage: re-running the compiler for {unit_count} unit(s)");
+        let header_started = Instant::now();
+        let header_progress = PhaseProgress::new("header usage", unit_count, show_progress);
+        let header_progress_ref = &header_progress;
+        let counts = HeaderUsageCounts::default();
+        let counts_ref = &counts;
         build_pool(jobs).install(|| {
             units.par_iter_mut().for_each(|(unit_id, unit)| {
                 let source = lock(shared).resolve(*unit_id).to_string();
-                for (header, usage) in crate::header_usage::analyze_unit_header_usage(
+                header_progress_ref.start(&source);
+                let result = crate::header_usage::analyze_unit_header_usage_detailed(
                     &source,
                     root_ref,
                     compile_commands_ref,
-                ) {
+                );
+                counts_ref.record(result.outcome, result.used_fallback);
+                for (header, usage) in result.usage {
                     let header_id = lock(shared).intern(&header);
                     unit.header_usage.insert(header_id, usage);
                 }
+                header_progress_ref.inc();
             });
         });
         unit_analysis = units.into_iter().collect();
+        header_progress.finish(format!(
+            "{} in {:.1}s",
+            counts.summary(),
+            header_started.elapsed().as_secs_f64()
+        ));
     }
 
+    log::info!("Finalizing analysis of {} unit(s)", unit_analysis.len());
     let mut analysis = finalize(&interner, root, AnalysisResult::from(unit_analysis));
 
     // Build the CMake target graph. The durations map holds each unit's total
@@ -880,8 +1050,17 @@ pub fn analyze_build_dir(
         };
         durations.insert(absolute, unit.total_duration);
     }
+    log::info!("Building target graph...");
     analysis.result.targets =
         crate::targets::build(build_dir, analysis.root.as_deref(), &durations);
+    match &analysis.result.targets {
+        Some(graph) => log::info!(
+            "Found {} target(s) and {} dependency edge(s)",
+            graph.targets.len(),
+            graph.edges.len()
+        ),
+        None => log::info!("No CMake File API or Ninja target data found"),
+    }
     Ok(analysis)
 }
 
@@ -980,6 +1159,19 @@ fn finalize(interner: &Mutex<Interner>, root: Option<String>, result: AnalysisRe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_messages_have_fixed_width() {
+        let short = fixed_width_message("main.cpp");
+        assert_eq!(short.chars().count(), PROGRESS_MESSAGE_WIDTH);
+        assert!(short.starts_with("main.cpp"));
+
+        let long = "a/very/long/path/to/some/deeply/nested/translation-unit.cpp";
+        let fitted = fixed_width_message(long);
+        assert_eq!(fitted.chars().count(), PROGRESS_MESSAGE_WIDTH);
+        assert!(fitted.starts_with('…'));
+        assert!(fitted.ends_with("translation-unit.cpp"));
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn trace_event(

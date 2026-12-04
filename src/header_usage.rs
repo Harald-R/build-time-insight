@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{BufReader, Cursor, Read};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 
 use serde::de::{
     self, DeserializeSeed, Deserializer as _, IgnoredAny, MapAccess, SeqAccess, Visitor,
@@ -31,6 +31,32 @@ pub enum HeaderUsage {
     NeedsDefinition,
 }
 
+/// Why a unit did (or did not) produce header-usage data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderUsageOutcome {
+    /// The AST was walked and the direct includes were classified.
+    Analyzed,
+    /// The unit did not directly include any project header.
+    NoDirectIncludes,
+    /// Preprocessing (`-E -H`) failed or could not be started.
+    PreprocessFailed,
+    /// The compiler could not be started or its AST dump could not be read.
+    AstDumpFailed,
+    /// The compiler emitted an AST document that could not be parsed.
+    AstParseFailed,
+}
+
+/// The result of analyzing one translation unit's header usage.
+#[derive(Debug)]
+pub struct HeaderUsageResult {
+    /// Classified directly included project headers.
+    pub usage: Vec<(String, HeaderUsage)>,
+    /// Why analysis stopped where it did.
+    pub outcome: HeaderUsageOutcome,
+    /// True when no matching compile command was found and defaults were used.
+    pub used_fallback: bool,
+}
+
 /// Run clang on a single translation unit and return, for each directly
 /// included project header, how the unit uses it.
 ///
@@ -43,22 +69,56 @@ pub fn analyze_unit_header_usage(
     root: Option<&str>,
     compile_commands: &Option<CompileCommands>,
 ) -> Vec<(String, HeaderUsage)> {
-    let invocation = Invocation::for_source(source, root, compile_commands);
-    let headers = invocation.direct_includes(root);
-    if headers.is_empty() {
-        return Vec::new();
-    }
-    let Some((mut child, summary)) = invocation.dump_ast(root, &headers) else {
-        return Vec::new();
+    analyze_unit_header_usage_detailed(source, root, compile_commands).usage
+}
+
+/// Like [`analyze_unit_header_usage`], but also reports why no usage was
+/// produced so callers can summarize skipped and failed units.
+pub fn analyze_unit_header_usage_detailed(
+    source: &str,
+    root: Option<&str>,
+    compile_commands: &Option<CompileCommands>,
+) -> HeaderUsageResult {
+    let (invocation, used_fallback) = Invocation::for_source(source, root, compile_commands);
+    let headers = match invocation.direct_includes(root) {
+        Ok(headers) => headers,
+        Err(()) => {
+            log::debug!("header usage: preprocessing {} failed", invocation.source);
+            return HeaderUsageResult {
+                usage: Vec::new(),
+                outcome: HeaderUsageOutcome::PreprocessFailed,
+                used_fallback,
+            };
+        }
     };
-    let success = child.wait().ok().is_some_and(|s| s.success());
-    if !success {
-        log::debug!("header usage: AST dump for {} failed", invocation.source);
-        return Vec::new();
+    if headers.is_empty() {
+        return HeaderUsageResult {
+            usage: Vec::new(),
+            outcome: HeaderUsageOutcome::NoDirectIncludes,
+            used_fallback,
+        };
     }
+    let summary = match invocation.dump_ast(root, &headers) {
+        Ok(summary) => summary,
+        Err(outcome) => {
+            log::debug!(
+                "header usage: AST analysis for {} failed ({outcome:?})",
+                invocation.source
+            );
+            return HeaderUsageResult {
+                usage: Vec::new(),
+                outcome,
+                used_fallback,
+            };
+        }
+    };
     let usage = classify(&summary, &headers);
     log::debug!("header usage for {}: {usage:?}", invocation.source);
-    usage
+    HeaderUsageResult {
+        usage,
+        outcome: HeaderUsageOutcome::Analyzed,
+        used_fallback,
+    }
 }
 
 /// Compile commands for the build, loaded from `compile_commands.json` in the
@@ -74,12 +134,45 @@ impl CompileCommands {
         loop {
             let path = dir.join("compile_commands.json");
             if path.is_file() {
-                let content = fs::read_to_string(&path).ok()?;
-                let entries: Vec<CompileCommand> = serde_json::from_str(&content).ok()?;
-                return Some(CompileCommands { entries });
+                let content = match fs::read_to_string(&path) {
+                    Ok(content) => content,
+                    Err(error) => {
+                        log::warn!(
+                            "header usage: could not read '{}': {error}; using compiler defaults",
+                            path.display()
+                        );
+                        return None;
+                    }
+                };
+                match serde_json::from_str::<Vec<CompileCommand>>(&content) {
+                    Ok(entries) => {
+                        log::info!(
+                            "Header usage: loaded {} compile command(s) from {}",
+                            entries.len(),
+                            path.display()
+                        );
+                        return Some(CompileCommands { entries });
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "header usage: could not parse '{}': {error}; using compiler defaults",
+                            path.display()
+                        );
+                        return None;
+                    }
+                }
             }
-            dir = dir.parent()?;
+            let Some(parent) = dir.parent() else {
+                break;
+            };
+            dir = parent;
         }
+        log::warn!(
+            "header usage: no compile_commands.json found above '{}'; \
+             using CXX/clang++ defaults",
+            build_dir
+        );
+        None
     }
 
     fn for_source(&self, absolute_source: &str, root: Option<&str>) -> Option<&CompileCommand> {
@@ -133,11 +226,13 @@ struct Invocation {
 }
 
 impl Invocation {
+    /// Builds the compiler invocation for `source`. The bool is true when no
+    /// matching compile command was found and default flags are used.
     fn for_source(
         source: &str,
         root: Option<&str>,
         compile_commands: &Option<CompileCommands>,
-    ) -> Self {
+    ) -> (Self, bool) {
         let absolute_source = if Path::new(source).is_absolute() {
             source.to_string()
         } else {
@@ -151,12 +246,15 @@ impl Invocation {
             .as_ref()
             .and_then(|cc| cc.for_source(&absolute_source, root))
         else {
-            return Self {
-                compiler: std::env::var("CXX").unwrap_or_else(|_| "clang++".to_string()),
-                directory: root.unwrap_or_default().to_string(),
-                flags: vec!["-std=c++17".to_string()],
-                source: absolute_source,
-            };
+            return (
+                Self {
+                    compiler: std::env::var("CXX").unwrap_or_else(|_| "clang++".to_string()),
+                    directory: root.unwrap_or_default().to_string(),
+                    flags: vec!["-std=c++17".to_string()],
+                    source: absolute_source,
+                },
+                true,
+            );
         };
 
         // Keep the compiler (argv[0]) intact: it may be a wrapper that sets up
@@ -202,54 +300,81 @@ impl Invocation {
             }
         }
 
-        Self {
-            compiler,
-            directory,
-            flags,
-            source: absolute_source,
-        }
+        (
+            Self {
+                compiler,
+                directory,
+                flags,
+                source: absolute_source,
+            },
+            false,
+        )
     }
 
     /// Returns the project headers directly included by the source, in
     /// analysis form (relative paths for project headers).
-    fn direct_includes(&self, root: Option<&str>) -> Vec<String> {
+    fn direct_includes(&self, root: Option<&str>) -> Result<Vec<String>, ()> {
         let mut cmd = Command::new(&self.compiler);
         cmd.current_dir(&self.directory);
         cmd.args(&self.flags);
         cmd.args(["-E", "-H", &self.source]);
         cmd.stdout(Stdio::null()).stderr(Stdio::piped());
 
-        let Ok(output) = cmd.output() else {
-            return Vec::new();
-        };
+        let output = cmd.output().map_err(|error| {
+            log::debug!(
+                "header usage: could not run '{}' for {}: {error}",
+                self.compiler,
+                self.source
+            );
+        })?;
         if !output.status.success() {
             log::debug!(
                 "header usage: preprocessing {} failed with {}",
                 self.source,
                 output.status
             );
-            return Vec::new();
+            if let Some(line) = String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .find(|line| !line.trim().is_empty())
+            {
+                log::debug!("header usage: compiler said: {line}");
+            }
+            return Err(());
         }
         let includes = parse_direct_includes(&output.stderr, &self.directory, root);
         log::debug!(
             "header usage: direct includes for {}: {includes:?}",
             self.source
         );
-        includes
+        Ok(includes)
     }
 
     /// Spawn clang and stream its `-ast-dump=json` stdout into a compact
     /// `Summary`. The (potentially hundreds of MB) dump is consumed
     /// incrementally and never materialized in memory.
-    fn dump_ast(&self, root: Option<&str>, headers: &[String]) -> Option<(Child, Summary)> {
+    fn dump_ast(
+        &self,
+        root: Option<&str>,
+        headers: &[String],
+    ) -> Result<Summary, HeaderUsageOutcome> {
         let mut cmd = Command::new(&self.compiler);
         cmd.current_dir(&self.directory);
         cmd.args(&self.flags);
         cmd.args(["-fsyntax-only", "-Xclang", "-ast-dump=json", &self.source]);
         cmd.stdout(Stdio::piped()).stderr(Stdio::null());
 
-        let mut child = cmd.spawn().ok()?;
-        let stdout = child.stdout.take()?;
+        let mut child = cmd.spawn().map_err(|error| {
+            log::debug!(
+                "header usage: could not run '{}' for {}: {error}",
+                self.compiler,
+                self.source
+            );
+            HeaderUsageOutcome::AstDumpFailed
+        })?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or(HeaderUsageOutcome::AstDumpFailed)?;
         let mut reader = BufReader::new(stdout);
 
         // Skip any diagnostics before the JSON document (which starts at the
@@ -259,7 +384,8 @@ impl Invocation {
         loop {
             if reader.read_exact(&mut byte).is_err() {
                 let _ = child.kill();
-                return None;
+                let _ = child.wait();
+                return Err(HeaderUsageOutcome::AstDumpFailed);
             }
             prefix.push(byte[0]);
             if byte[0] == b'{' {
@@ -267,7 +393,8 @@ impl Invocation {
             }
             if prefix.len() > 4096 {
                 let _ = child.kill();
-                return None;
+                let _ = child.wait();
+                return Err(HeaderUsageOutcome::AstDumpFailed);
             }
         }
 
@@ -275,14 +402,22 @@ impl Invocation {
         let mut de = serde_json::Deserializer::from_reader(stream);
         let mut summary = Summary::default();
         let source = normalize(root, &self.source);
-        let _ = de.deserialize_any(NodeVisitor {
+        let parsed = de.deserialize_any(NodeVisitor {
             summary: &mut summary,
             root,
             source: &source,
             headers,
             inherited: None,
         });
-        Some((child, summary))
+        if parsed.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(HeaderUsageOutcome::AstParseFailed);
+        }
+        match child.wait() {
+            Ok(status) if status.success() => Ok(summary),
+            _ => Err(HeaderUsageOutcome::AstDumpFailed),
+        }
     }
 }
 
@@ -1208,11 +1343,12 @@ mod tests {
                 command: None,
             }],
         };
-        let invocation = Invocation::for_source(
+        let (invocation, used_fallback) = Invocation::for_source(
             "tests/data/cpp-general-project/src/a.cpp",
             Some("/repo"),
             &Some(compile_commands),
         );
+        assert!(!used_fallback);
         assert_eq!(
             invocation.directory,
             "/repo/tests/data/cpp-general-project/build-clang-18"
